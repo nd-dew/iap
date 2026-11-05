@@ -30,6 +30,7 @@ DB = os.getenv("IAP_DB", "iap")
 STATE_DIR = Path(os.getenv("XDG_STATE_HOME", HOME / ".local/state")) / "iap"
 PID_FILE = STATE_DIR / "iap.pid"
 LOG_FILE = STATE_DIR / "iap.log"
+HEADS_FILE = STATE_DIR / "heads"  # commit of each repo when the service started
 ENDPOINT = f"http://localhost:{PORT}"
 REPOS = {
     name: path
@@ -217,6 +218,27 @@ def _section(title: str) -> Group:
     return Group("", Rule(f"[dim]{title}[/]", align="left", style="dim"))
 
 
+def _stale_hint(name: str, path: Path, heads: dict[str, str], since: float) -> str | None:
+    """What changed in a repo since the service started, and how to load it; None if nothing did."""
+    if name == "iap-apps":
+        # Small enough to scan: the addon folders the service actually loads
+        changed = sorted(
+            f for d in (APPS_DIR / "iap_ai", APPS_DIR / "iap_common") if d.is_dir() for f in d.rglob("*")
+            if f.suffix in (".py", ".xml", ".csv") and "__pycache__" not in f.parts and f.stat().st_mtime > since
+        )
+        if not changed:
+            return None
+        # Python is reloaded by a restart; data files and manifests need a module update
+        update = any(f.suffix != ".py" or f.name == "__manifest__.py" for f in changed)
+        files = changed[0].name + (", …" if len(changed) > 1 else "")
+        what = f"{len(changed)} file{'s' * (len(changed) > 1)} changed ({files})"
+        return f"[yellow]⟳ {what}: iap restart{' -u' if update else ''}[/]"
+    # Odoo itself is too big to scan; a different commit means a pull or branch switch
+    if name in heads and _git(path, "rev-parse", "HEAD") != heads[name]:
+        return "[yellow]⟳ checkout changed since start: iap restart[/]"
+    return None
+
+
 def _show_status(pid: int | None) -> None:
     healthy = _healthy()
     if pid and healthy:
@@ -228,6 +250,17 @@ def _show_status(pid: int | None) -> None:
     else:
         state = "[bold red]○ stopped[/]"
 
+    hints = {}
+    if pid:
+        try:
+            heads = dict(line.split() for line in HEADS_FILE.read_text().splitlines())
+        except (FileNotFoundError, ValueError):
+            heads = {}  # started by an older iap
+        since = PID_FILE.stat().st_mtime
+        hints = {name: h for name, path in REPOS.items() if (h := _stale_hint(name, path, heads, since))}
+        if hints:
+            state += "  [yellow]⟳ code changed since start[/]"
+
     service = _grid()
     service.add_row("state", state)
     if pid:
@@ -237,7 +270,7 @@ def _show_status(pid: int | None) -> None:
     service.add_row("log", str(LOG_FILE))
     code = _grid()
     for name, path in REPOS.items():
-        code.add_row(name, f"{path}\n{_repo_state(path)}")
+        code.add_row(name, "\n".join(filter(None, (str(path), _repo_state(path), hints.get(name)))))
     console.print(Panel(
         Group(service, _section("client databases"), _client_rows(), _section("code"), code),
         title="local IAP", title_align="left",
@@ -294,6 +327,7 @@ def _start(update: bool = False) -> None:
             start_new_session=True,  # own process group, so stop() takes the workers down too
         )
     PID_FILE.write_text(str(proc.pid))
+    HEADS_FILE.write_text("".join(f"{name} {_git(path, 'rev-parse', 'HEAD')}\n" for name, path in REPOS.items()))
 
     what = "installing odoo_ai in a new database" if first_run else "updating odoo_ai" if update else "starting"
     with console.status(f"[bold]{what}[/] on {ENDPOINT} ..."):
