@@ -61,13 +61,13 @@ def test_render_unit_default():
     )
     assert "ExecStart=/home/u/.local/bin/iap run\n" in unit
     assert "WorkingDirectory=/odoo\n" in unit
-    assert "EnvironmentFile=%h/.config/iap/env\n" in unit
+    assert f"EnvironmentFile={cli.ENV_FILE}\n" in unit
     assert "Environment=PATH=/home/u/.local/bin:/usr/bin\n" in unit
     assert "Environment=IAP_PORT=8086\n" in unit
     assert "Environment=IAP_GEVENT_PORT=8087\n" in unit
     assert "Environment=IAP_ODOO_DIR=/odoo\n" in unit
     assert "--dev" not in unit
-    assert "StandardOutput=append:%h/.local/state/iap/iap.log" in unit
+    assert f"StandardOutput=append:{cli.LOG_FILE}" in unit
     assert "WantedBy=default.target" in unit
 
 
