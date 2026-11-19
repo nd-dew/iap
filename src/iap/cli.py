@@ -3,11 +3,20 @@
 `iap` with no arguments starts the service, or shows its status if it is
 already running. Dev databases are pointed at it with
 `iap connect <db>`, which sets their `ai.endpoint` parameter.
+
+`iap service install` runs it as a systemd user service instead (Linux): it
+survives reboots and crashes, and start/stop/restart/status then go through
+systemd. `iap run` is the foreground command that unit executes.
 """
+import getpass
 import os
+import platform
+import re
+import shutil
 import signal
 import socket
 import subprocess
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -26,11 +35,18 @@ ODOO_DIR = Path(os.getenv("IAP_ODOO_DIR", HOME / "repos/Odoo/wt/saas-19.4"))
 APPS_DIR = Path(os.getenv("IAP_APPS_DIR", HOME / "repos/iap-apps"))
 PYTHON = Path(os.getenv("IAP_PYTHON", ODOO_DIR / ".venv/bin/python"))
 PORT = int(os.getenv("IAP_PORT", "8086"))
+GEVENT_PORT = int(os.getenv("IAP_GEVENT_PORT", PORT + 1))  # Odoo's longpolling port, with --workers
 DB = os.getenv("IAP_DB", "iap")
 STATE_DIR = Path(os.getenv("XDG_STATE_HOME", HOME / ".local/state")) / "iap"
 PID_FILE = STATE_DIR / "iap.pid"
 LOG_FILE = STATE_DIR / "iap.log"
 HEADS_FILE = STATE_DIR / "heads"  # commit of each repo when the service started
+UPDATE_ONCE = STATE_DIR / "update-once"  # makes the next `iap run` update odoo_ai (systemd can't pass -u)
+CONFIG_HOME = Path(os.getenv("XDG_CONFIG_HOME", HOME / ".config"))
+CONFIG_DIR = CONFIG_HOME / "iap"  # secrets for the service
+ENV_FILE = CONFIG_DIR / "env"
+SA_FILE = CONFIG_DIR / "gcp-sa.json"
+UNIT_FILE = CONFIG_HOME / "systemd/user/iap.service"
 ENDPOINT = f"http://localhost:{PORT}"
 REPOS = {
     name: path
@@ -40,12 +56,16 @@ REPOS = {
 # Provider credentials read by iap_ai: OpenAI, and the Vertex / Gemini Enterprise service account
 API_KEYS = ("OPENAI_API_KEY", "GEAP_SERVICE_ACCOUNT")
 START_TIMEOUT = 90
+# Configuration variables copied into the unit when they are set at install time
+CONFIG_VARS = ("IAP_ODOO_DIR", "IAP_APPS_DIR", "IAP_PYTHON", "IAP_PORT", "IAP_GEVENT_PORT", "IAP_DB")
 
 app = typer.Typer(
     help="Run the Odoo AI IAP service locally.",
     no_args_is_help=False,
     add_completion=False,
 )
+service_app = typer.Typer(help="Run the IAP as a systemd user service (Linux).", no_args_is_help=True)
+app.add_typer(service_app, name="service")
 console = Console()
 
 
@@ -239,6 +259,19 @@ def _stale_hint(name: str, path: Path, heads: dict[str, str], since: float) -> s
     return None
 
 
+def _mode() -> str:
+    if not _service_installed():
+        return "background  [dim](iap service install: survive reboots and crashes)[/]"
+    enabled = "[green]enabled[/]" if _service_enabled() else "[yellow]disabled[/]"
+    active = "[green]active[/]" if _service_active() else "[yellow]inactive[/]"
+    return f"service  [dim](systemd user unit: {enabled}, {active})[/]"
+
+
+def _current_pid() -> int | None:
+    """Pid of the running server: systemd's main pid in service mode, else the pid file's."""
+    return _service_pid() if _service_installed() else _read_pid()
+
+
 def _show_status(pid: int | None) -> None:
     healthy = _healthy()
     if pid and healthy:
@@ -251,18 +284,22 @@ def _show_status(pid: int | None) -> None:
         state = "[bold red]○ stopped[/]"
 
     hints = {}
-    if pid:
+    if pid and healthy:  # only meaningful while the server is up
         try:
             heads = dict(line.split() for line in HEADS_FILE.read_text().splitlines())
         except (FileNotFoundError, ValueError):
             heads = {}  # started by an older iap
-        since = PID_FILE.stat().st_mtime
-        hints = {name: h for name, path in REPOS.items() if (h := _stale_hint(name, path, heads, since))}
+        try:
+            since = HEADS_FILE.stat().st_mtime  # written at launch, in both modes
+            hints = {name: h for name, path in REPOS.items() if (h := _stale_hint(name, path, heads, since))}
+        except OSError:
+            pass
         if hints:
             state += "  [yellow]⟳ code changed since start[/]"
 
     service = _grid()
     service.add_row("state", state)
+    service.add_row("mode", _mode())
     if pid:
         service.add_row("pid", f"{pid}  (up {_uptime(pid)})")
     service.add_row("endpoint", ENDPOINT)
@@ -278,73 +315,289 @@ def _show_status(pid: int | None) -> None:
 
 
 # ---------------------------------------------------------------------------
-# commands
+# systemd service helpers
 # ---------------------------------------------------------------------------
 
-def _start(update: bool = False) -> None:
-    if pid := _read_pid():
-        console.print("[yellow]Already running.[/]")
-        _show_status(pid)
-        return
-    if _port_open():
-        console.print(f"[red]Port {PORT} is already in use by another process.[/] Stop it, or set IAP_PORT.")
+def _supported() -> bool:
+    return platform.system() == "Linux"
+
+
+def _systemctl(*args: str, check: bool = False) -> subprocess.CompletedProcess:
+    """Run `systemctl --user`; with check, print the error and exit if it fails."""
+    res = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+    if check and res.returncode:
+        console.print(f"[red]systemctl --user {' '.join(args)} failed:[/] {res.stderr.strip()}")
         raise typer.Exit(1)
+    return res
+
+
+def _service_installed() -> bool:
+    return _supported() and UNIT_FILE.exists()
+
+
+def _service_active() -> bool:
+    return _supported() and _systemctl("is-active", "--quiet", "iap").returncode == 0
+
+
+def _service_enabled() -> bool:
+    return _supported() and _systemctl("is-enabled", "--quiet", "iap").returncode == 0
+
+
+def _service_pid() -> int | None:
+    res = _systemctl("show", "-p", "MainPID", "--value", "iap")
+    try:
+        return int(res.stdout.strip()) or None
+    except ValueError:
+        return None
+
+
+def _require_linux() -> None:
+    if not _supported():
+        console.print(f"[yellow]iap service: not supported yet on {platform.system()}.[/]")
+        raise typer.Exit(1)
+
+
+def _tilde(path: Path) -> str:
+    try:
+        return f"~/{path.relative_to(HOME)}"
+    except ValueError:
+        return str(path)
+
+
+def _unit_value(value: str) -> str:
+    """A value for an Environment= line: `%` is a systemd specifier, and spaces need quotes."""
+    value = value.replace("%", "%%")
+    if re.fullmatch(r"[^\s\"'\\]+", value):
+        return value
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _unit_path() -> str:
+    """PATH for the service: the dirs of the tools it needs (uv, psql, git), then the system ones."""
+    dirs = [str(Path(exe).parent) for tool in ("uv", "psql", "git") if (exe := shutil.which(tool))]
+    dirs += ["/usr/local/bin", "/usr/bin", "/bin"]
+    return ":".join(dict.fromkeys(dirs))
+
+
+def _render_unit(iap_exe: str, path: str, config_env: dict[str, str], dev: bool) -> str:
+    """The systemd unit text. Pure: everything it needs is passed in."""
+    env_lines = "".join(f"Environment={_unit_value(f'{k}={v}')}\n" for k, v in config_env.items())
+    exec_start = f"{_unit_value(iap_exe)} run" + (" --dev" if dev else "")
+    return (
+        "[Unit]\n"
+        "Description=Local Odoo AI IAP service (iap-apps on Odoo 19.4)\n"
+        "After=network-online.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"WorkingDirectory={config_env.get('IAP_ODOO_DIR', ODOO_DIR)}\n"
+        "EnvironmentFile=%h/.config/iap/env\n"
+        f"Environment={_unit_value(f'PATH={path}')}\n"
+        f"{env_lines}"
+        f"ExecStart={exec_start}\n"
+        "Restart=always\n"
+        "RestartSec=3\n"
+        "TimeoutStopSec=30\n"
+        "KillMode=control-group\n"
+        "StandardOutput=append:%h/.local/state/iap/iap.log\n"
+        "StandardError=inherit\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def _env_quote(value: str) -> str:
+    """A value for a systemd EnvironmentFile line."""
+    if re.fullmatch(r"[A-Za-z0-9_./:@+,=-]+", value):
+        return value
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _write_secret(path: Path, text: str) -> None:
+    """Write a file that is never readable by others, not even briefly."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        os.fchmod(f.fileno(), 0o600)  # also for a file that already existed
+        f.write(text)
+
+
+def _write_env_files(force: bool) -> None:
+    """Write the service's secrets from the current environment; never prints a value."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    CONFIG_DIR.chmod(0o700)
+    account = os.getenv("GEAP_SERVICE_ACCOUNT")
+    sa_path = None
+    if account:
+        if SA_FILE.exists() and not force:
+            console.print(f"keeping existing {_tilde(SA_FILE)} [dim](--force-env to rewrite)[/]")
+        else:
+            _write_secret(SA_FILE, account)
+            console.print(f"wrote {_tilde(SA_FILE)} [dim](GEAP_SERVICE_ACCOUNT)[/]")
+        sa_path = SA_FILE
+    elif sa_file := os.getenv("GEAP_SERVICE_ACCOUNT_FILE"):
+        sa_path = Path(sa_file).expanduser().resolve()
+
+    if ENV_FILE.exists() and not force:
+        console.print(f"keeping existing {_tilde(ENV_FILE)} [dim](--force-env to rewrite)[/]")
+        return
+    values = {
+        "OPENAI_API_KEY": os.getenv("OPENAI_API_KEY"),
+        "GEAP_SERVICE_ACCOUNT_FILE": str(sa_path) if sa_path else None,
+    }
+    values = {k: v for k, v in values.items() if v}
+    _write_secret(ENV_FILE, "".join(f"{k}={_env_quote(v)}\n" for k, v in values.items()))
+    console.print(f"wrote {_tilde(ENV_FILE)} [dim]({', '.join(values) or 'no keys set'})[/]")
+
+
+def _linger_enabled() -> bool | None:
+    res = subprocess.run(
+        ["loginctl", "show-user", getpass.getuser(), "-p", "Linger", "--value"], capture_output=True, text=True,
+    )
+    return {"yes": True, "no": False}.get(res.stdout.strip())
+
+
+# ---------------------------------------------------------------------------
+# server command
+# ---------------------------------------------------------------------------
+
+def _check_paths() -> None:
     for path in (ODOO_DIR / "odoo/odoo-bin", APPS_DIR / "iap_ai", PYTHON):
         if not path.exists():
             console.print(f"[red]Missing {path}[/] (see IAP_ODOO_DIR / IAP_APPS_DIR / IAP_PYTHON)")
             raise typer.Exit(1)
-    if missing := [k for k in API_KEYS if not os.getenv(k)]:
+
+
+def _warn_missing_keys(env: dict[str, str] | None = None) -> None:
+    env = os.environ if env is None else env
+    if missing := [k for k in API_KEYS if not env.get(k)]:
         console.print(f"[yellow]{', '.join(missing)} not set; calls to that provider will fail.[/]")
 
+
+def _server_cmd(update: bool, dev: bool, first_run: bool = False) -> list[str]:
+    """The Odoo command line, shared by `start` (background) and `run` (foreground)."""
     # Enterprise isn't needed by odoo_ai; it's only used if present
     addons = ",".join(str(p) for p in (
         ODOO_DIR / "odoo/addons", ODOO_DIR / "enterprise", APPS_DIR / "iap_ai", APPS_DIR / "iap_common",
     ) if p.is_dir())
-    first_run = not _db_exists(DB)
     cmd = [
         # The Odoo venv provides Odoo's deps; iap_ai's own deps are layered on top for this run only
-        "uv", "run", "--no-project", "--python", str(PYTHON),
+        shutil.which("uv") or "uv", "run", "--no-project", "--python", str(PYTHON),
         "--with-requirements", str(APPS_DIR / "iap_ai/requirements.txt"),
         # iap_common imports it but declares no requirements file
         "--with", "decorator",
         "python", str(ODOO_DIR / "odoo/odoo-bin"),
         "--addons-path", addons,
         "-d", DB,
+        "--http-interface", "127.0.0.1",
         "--http-port", str(PORT),
+        "--gevent-port", str(GEVENT_PORT),
         "--workers=1",
-        "--dev=all",
     ]
+    if dev:
+        cmd.append("--dev=all")
     if first_run:
         cmd += ["-i", "odoo_ai"]
     elif update:
         cmd += ["-u", "odoo_ai"]
+    return cmd
 
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+def _server_env() -> dict[str, str]:
+    """Environment of the server process: ours, plus the service account read from its file if needed."""
     env = {**os.environ, "ODOO_AI_TEST_MODE": "1"}  # no IAP billing/credit checks
-    with LOG_FILE.open("w") as log:
-        proc = subprocess.Popen(
-            cmd, cwd=ODOO_DIR, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-            start_new_session=True,  # own process group, so stop() takes the workers down too
-        )
-    PID_FILE.write_text(str(proc.pid))
+    if (sa_file := os.getenv("GEAP_SERVICE_ACCOUNT_FILE")) and not env.get("GEAP_SERVICE_ACCOUNT"):
+        try:
+            env["GEAP_SERVICE_ACCOUNT"] = Path(sa_file).expanduser().read_text()
+        except OSError:
+            console.print(f"[yellow]Cannot read GEAP_SERVICE_ACCOUNT_FILE ({sa_file}).[/]")
+    return env
+
+
+def _write_heads() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
     HEADS_FILE.write_text("".join(f"{name} {_git(path, 'rev-parse', 'HEAD')}\n" for name, path in REPOS.items()))
 
-    what = "installing odoo_ai in a new database" if first_run else "updating odoo_ai" if update else "starting"
+
+def _wait_healthy(what: str, proc: subprocess.Popen | None = None) -> None:
     with console.status(f"[bold]{what}[/] on {ENDPOINT} ..."):
         deadline = time.monotonic() + START_TIMEOUT
         while time.monotonic() < deadline:
-            if proc.poll() is not None:
+            if proc is not None and proc.poll() is not None:
                 PID_FILE.unlink(missing_ok=True)
                 console.print(f"[red]IAP exited with code {proc.returncode}.[/]")
                 _show_logs(30)
                 raise typer.Exit(1)
             if _healthy():
-                break
+                return
             time.sleep(0.5)
-        else:
-            console.print(f"[yellow]Not healthy after {START_TIMEOUT}s; still running, check the logs.[/]")
+    console.print(f"[yellow]Not healthy after {START_TIMEOUT}s; still running, check the logs.[/]")
+
+
+# ---------------------------------------------------------------------------
+# commands
+# ---------------------------------------------------------------------------
+
+def _start_background(update: bool = False, dev: bool = True) -> None:
+    if pid := _read_pid():
+        console.print("[yellow]Already running.[/]")
+        _show_status(pid)
+        return
+    if _service_active():
+        console.print("[yellow]Already running as a service[/] (iap service status). Use iap restart to restart it.")
+        raise typer.Exit(1)
+    if _port_open():
+        console.print(f"[red]Port {PORT} is already in use by another process.[/] Stop it, or set IAP_PORT.")
+        raise typer.Exit(1)
+    _check_paths()
+    _warn_missing_keys()
+
+    first_run = not _db_exists(DB)
+    cmd = _server_cmd(update, dev, first_run)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with LOG_FILE.open("w") as log:
+        proc = subprocess.Popen(
+            cmd, cwd=ODOO_DIR, env=_server_env(), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True,  # own process group, so stop() takes the workers down too
+        )
+    PID_FILE.write_text(str(proc.pid))
+    _write_heads()
+
+    what = "installing odoo_ai in a new database" if first_run else "updating odoo_ai" if update else "starting"
+    _wait_healthy(what, proc)
     _show_status(proc.pid)
     console.print(f"Point a database at it with [bold]iap connect <db>[/].")
+
+
+def _update_once() -> None:
+    """Service mode: systemd can't pass -u, so leave a marker that the next `iap run` consumes."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    UPDATE_ONCE.touch()
+    console.print("odoo_ai will be updated on this restart.")
+
+
+def _start_service(update: bool) -> None:
+    if _service_active():
+        console.print("[green]Running as a service.[/]")
+        if update:
+            _update_once()
+            console.print("[dim]Applied on the next restart: iap restart[/]")
+        _show_status(_current_pid())
+        return
+    if update:
+        _update_once()
+    console.print("Starting the systemd service ...")
+    _systemctl("start", "iap", check=True)
+    _wait_healthy("updating odoo_ai" if update else "starting")
+    _show_status(_current_pid())
+    console.print(f"Point a database at it with [bold]iap connect <db>[/].")
+
+
+def _start(update: bool = False) -> None:
+    if _service_installed():
+        _start_service(update)
+    else:
+        _start_background(update)
 
 
 def _stop() -> bool:
@@ -372,21 +625,127 @@ def main(ctx: typer.Context) -> None:
 
 @app.command()
 def start(update: bool = typer.Option(False, "--update", "-u", help="Update the odoo_ai module on start.")) -> None:
-    """Start the IAP service in the background."""
+    """Start the IAP service (a systemd service if installed, else in the background)."""
     _start(update)
 
 
 @app.command()
 def stop() -> None:
     """Stop the IAP service."""
+    if _service_installed():
+        _systemctl("stop", "iap", check=True)
+        console.print("[green]Stopped[/] (systemd service).")
+        return
     console.print("[green]Stopped.[/]" if _stop() else "[dim]Not running.[/]")
 
 
 @app.command()
 def restart(update: bool = typer.Option(False, "--update", "-u", help="Update the odoo_ai module on start.")) -> None:
     """Restart the IAP service (e.g. after switching the iap-apps branch)."""
+    if _service_installed():
+        if update:
+            _update_once()
+        console.print("Restarting (systemd service) ...")
+        _systemctl("restart", "iap", check=True)
+        _wait_healthy("updating odoo_ai" if update else "restarting")
+        _show_status(_current_pid())
+        return
     _stop()
-    _start(update)
+    _start_background(update)
+
+
+@app.command()
+def run(
+    update: bool = typer.Option(False, "--update", "-u", help="Update the odoo_ai module on start."),
+    dev: bool = typer.Option(False, "--dev", help="Pass --dev=all to Odoo (auto-reload)."),
+) -> None:
+    """Run the server in the foreground (what the systemd unit executes)."""
+    _check_paths()
+    env = _server_env()
+    _warn_missing_keys(env)
+    update = update or UPDATE_ONCE.exists()
+    cmd = _server_cmd(update, dev, first_run=not _db_exists(DB))
+    _write_heads()
+    UPDATE_ONCE.unlink(missing_ok=True)
+    os.chdir(ODOO_DIR)
+    os.execvpe(cmd[0], cmd, env)  # no fork: systemd supervises Odoo itself
+
+
+# ---------------------------------------------------------------------------
+# service commands
+# ---------------------------------------------------------------------------
+
+@service_app.command()
+def install(
+    replace: bool = typer.Option(False, "--replace", help="Stop a background instance from `iap start` first."),
+    dev: bool = typer.Option(False, "--dev", help="Run Odoo with --dev=all (auto-reload) in the service."),
+    no_enable: bool = typer.Option(False, "--no-enable", help="Only write the unit; don't enable or start it."),
+    force_env: bool = typer.Option(False, "--force-env", help="Rewrite ~/.config/iap/env and gcp-sa.json if present."),
+) -> None:
+    """Install and start the IAP as a systemd user service."""
+    _require_linux()
+    _check_paths()
+    pid = _read_pid()
+    if pid and not replace:
+        console.print(f"[red]A background instance is running (pid {pid}).[/] Use --replace to stop it and start the service.")
+        raise typer.Exit(1)
+    if not pid and _port_open() and not _service_active():
+        console.print(f"[red]Port {PORT} is already in use by another process.[/] Stop it, or set IAP_PORT.")
+        raise typer.Exit(1)
+    _warn_missing_keys()
+    if pid:
+        console.print("[yellow]Stopping the background instance; IAP calls fail for a few seconds.[/]")
+        _stop()
+
+    _write_env_files(force_env)
+    iap_exe = shutil.which("iap") or str(Path(sys.argv[0]).resolve())
+    config_env = {k: os.environ[k] for k in CONFIG_VARS if k in os.environ}
+    UNIT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    UNIT_FILE.write_text(_render_unit(iap_exe, _unit_path(), config_env, dev))
+    console.print(f"wrote {_tilde(UNIT_FILE)}")
+    _systemctl("daemon-reload", check=True)
+
+    if no_enable:
+        console.print("Not enabled. Start it with [bold]systemctl --user enable --now iap[/].")
+    else:
+        _systemctl("enable", "--now", "iap", check=True)
+        _wait_healthy("starting")
+        _show_status(_current_pid())
+        console.print("Point a database at it with [bold]iap connect <db>[/].")
+    if _linger_enabled() is False:
+        console.print("[yellow]To start at boot without logging in:[/] sudo loginctl enable-linger $USER")
+
+
+@service_app.command()
+def uninstall(
+    purge: bool = typer.Option(False, "--purge", help="Also delete ~/.config/iap/env and gcp-sa.json."),
+) -> None:
+    """Stop and remove the systemd service."""
+    _require_linux()
+    if not UNIT_FILE.exists():
+        console.print("[dim]Service not installed.[/]")
+    else:
+        _systemctl("disable", "--now", "iap")
+        UNIT_FILE.unlink()
+        _systemctl("daemon-reload")
+        console.print("[green]Service removed.[/] Start it in the background with iap start.")
+    UPDATE_ONCE.unlink(missing_ok=True)
+    if purge:
+        ENV_FILE.unlink(missing_ok=True)
+        SA_FILE.unlink(missing_ok=True)
+        console.print(f"removed {_tilde(ENV_FILE)} and {_tilde(SA_FILE)}")
+
+
+@service_app.command("status")
+def service_status() -> None:
+    """Show whether the systemd service is enabled and active, and the usual status."""
+    _require_linux()
+    if not _service_installed():
+        console.print("[dim]Service not installed (iap service install).[/]")
+    else:
+        console.print(f"enabled: {_systemctl('is-enabled', 'iap').stdout.strip() or '?'}")
+        console.print(f"active:  {_systemctl('is-active', 'iap').stdout.strip() or '?'}")
+    _show_status(_current_pid())
 
 
 @app.command()
@@ -396,14 +755,14 @@ def status(
     """Show whether the IAP service is running, which databases use it, and how its code compares to upstream."""
     if fetch:
         _fetch(list(REPOS.values()))
-    _show_status(_read_pid())
+    _show_status(_current_pid())
 
 
 @app.command()
 def fetch() -> None:
     """Fetch upstream for the Odoo and iap-apps repos the service runs on, and show the status."""
     _fetch(list(REPOS.values()))
-    _show_status(_read_pid())
+    _show_status(_current_pid())
 
 
 @app.command()
@@ -411,7 +770,7 @@ def logs(
     follow: bool = typer.Option(False, "--follow", "-f", help="Keep following the log."),
     lines: int = typer.Option(50, "--lines", "-n", help="Log lines to show."),
 ) -> None:
-    """Show the IAP service log."""
+    """Show the IAP service log (in service mode, `journalctl --user -u iap` works too)."""
     if follow:
         os.execvp("tail", ["tail", "-n", str(lines), "-F", str(LOG_FILE)])
     _show_logs(lines)

@@ -30,7 +30,33 @@ iap connect --all   # point your local Odoo databases at it
 iap logs -f         # watch it work
 ```
 
+`iap start` is the quick way: it runs in the background, but doesn't survive a
+reboot or a crash. To keep it always on, [run it as a service](#run-it-as-a-service).
+
 See `iap --help` for the rest.
+
+## Run it as a service
+
+On Linux, `iap` can run the IAP as a systemd user service: it starts at login (or at
+boot, see below) and restarts after a crash.
+
+```bash
+iap service install   # write the unit, enable and start it
+iap service status    # enabled / active, plus the usual status
+iap logs -f           # same log file; `journalctl --user -u iap` works too
+iap service uninstall # stop and remove it (--purge also deletes the saved keys)
+```
+
+- Your keys are copied once from the environment to `~/.config/iap/env` (and
+  `gcp-sa.json`), mode 600. They are never printed. `--force-env` rewrites them.
+- If `iap start` is already running, use `iap service install --replace`. Calls fail
+  for a few seconds.
+- Once installed, `iap start`, `stop`, `restart` and `status` go through systemd, and
+  `iap start` never launches a second copy. `iap restart -u` also updates `odoo_ai`.
+- The service runs without `--dev` (auto-reload could restart it mid-call). Use
+  `iap service install --dev` to keep it.
+- To start at boot without logging in: `sudo loginctl enable-linger $USER`
+  (`install` prints this hint when needed).
 
 ## How it works
 
@@ -65,8 +91,9 @@ All optional, via environment variables:
 | `IAP_APPS_DIR` | `~/repos/iap-apps` |
 | `IAP_PYTHON` | `$IAP_ODOO_DIR/.venv/bin/python` |
 | `IAP_PORT` | `8086` |
+| `IAP_GEVENT_PORT` | `IAP_PORT + 1` (Odoo's longpolling port) |
 | `IAP_DB` | `iap` |
 
-State (pid file, log) lives in `~/.local/state/iap/`.
+State (pid file, log) lives in `~/.local/state/iap/`. The service's keys live in `~/.config/iap/`.
 `iap_ai`'s own Python requirements are layered on top of the Odoo venv for each run,
 so that venv is never modified.
