@@ -93,6 +93,13 @@ All optional, via environment variables:
 | `IAP_PORT` | `8086` |
 | `IAP_GEVENT_PORT` | `IAP_PORT + 1` (Odoo's longpolling port) |
 | `IAP_DB` | `iap` |
+| `IAP_WORKERS` | `4` (Odoo HTTP workers, so a slow request doesn't block the others; an integer >= 1, else the default) |
+| `IAP_LIMIT_TIME_REAL` | `300` (seconds of wall clock per request, enough for slow embedding batches) |
+| `IAP_LIMIT_TIME_CPU` | `120` (seconds of CPU per request) |
+
+Odoo's memory limits per worker and its cron workers (`--max-cron-threads`, 2) keep their defaults.
+`iap status` shows the running server's workers and time limits, and flags a pending change
+until the next `iap restart`. `iap service install` copies these variables into the unit when they're set.
 
 State (pid file, log) lives in `~/.local/state/iap/`. The service's keys live in `~/.config/iap/`.
 `iap_ai`'s own Python requirements are layered on top of the Odoo venv for each run,

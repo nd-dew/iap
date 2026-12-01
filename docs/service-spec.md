@@ -42,7 +42,7 @@ After=network-online.target
 Type=simple
 WorkingDirectory=<IAP_ODOO_DIR>
 EnvironmentFile=%h/.config/iap/env
-Environment=IAP_ODOO_DIR=… IAP_APPS_DIR=… IAP_PYTHON=… IAP_PORT=… IAP_DB=…
+Environment=IAP_ODOO_DIR=… IAP_APPS_DIR=… IAP_PYTHON=… IAP_PORT=… IAP_DB=… IAP_WORKERS=… IAP_LIMIT_TIME_REAL=… IAP_LIMIT_TIME_CPU=…
 ExecStart=<absolute path to the installed iap executable> run
 Restart=always
 RestartSec=3
@@ -59,7 +59,8 @@ WantedBy=default.target
 
 ## Server command adjustments (both `start` and `run`)
 - `--http-interface 127.0.0.1`, so it's localhost only (it's already reached via localhost).
-- **The gevent/longpolling port:** with `--workers=1`, Odoo also opens 8072, which clashes with any other local Odoo using workers. Add `--gevent-port` from a new `IAP_GEVENT_PORT`, default `IAP_PORT + 1` (8087).
+- **Workers and time limits:** `--workers=$IAP_WORKERS` (default 4), `--limit-time-real=$IAP_LIMIT_TIME_REAL` (default 300) and `--limit-time-cpu=$IAP_LIMIT_TIME_CPU` (default 120). Memory limits and `--max-cron-threads` keep Odoo's defaults.
+- **The gevent/longpolling port:** with `--workers`, Odoo also opens 8072, which clashes with any other local Odoo using workers. Add `--gevent-port` from a new `IAP_GEVENT_PORT`, default `IAP_PORT + 1` (8087).
 - `--dev=all`: keep it for `iap start` as today (developer convenience). For the **service**, default to **no** `--dev` (auto-reload can restart it in the middle of a live call), with `iap service install --dev` to keep it.
 
 ## Secrets

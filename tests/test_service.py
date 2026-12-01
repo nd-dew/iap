@@ -293,3 +293,50 @@ def test_run_consumes_update_once_and_execs(env, monkeypatch):
     assert not cli.UPDATE_ONCE.exists()
     assert chdir == [env.tmp]
     assert "SA-SECRET" not in res.output
+
+
+# --- workers and time limits -----------------------------------------------
+
+@pytest.mark.parametrize("raw, expected", [
+    (None, 4), ("", 4), ("abc", 4), ("2.5", 4), ("0", 4), ("-3", 4), ("1", 1), ("8", 8), (" 6 ", 6),
+])
+def test_env_int(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv("IAP_WORKERS", raising=False)
+    else:
+        monkeypatch.setenv("IAP_WORKERS", raw)
+    assert cli._env_int("IAP_WORKERS", 4) == expected
+
+
+def test_server_cmd_workers_and_limits(monkeypatch):
+    monkeypatch.setattr(cli, "WORKERS", 6)
+    monkeypatch.setattr(cli, "LIMIT_TIME_REAL", 600)
+    monkeypatch.setattr(cli, "LIMIT_TIME_CPU", 90)
+    cmd = cli._server_cmd(update=False, dev=False)
+    assert "--workers=6" in cmd and "--workers=1" not in cmd
+    assert "--limit-time-real=600" in cmd and "--limit-time-cpu=90" in cmd
+    assert not any(a.startswith("--max-cron-threads") for a in cmd)
+    assert "--gevent-port" in cmd
+
+
+def test_limits_row_shows_running_and_pending(monkeypatch):
+    monkeypatch.setattr(cli, "WORKERS", 4)
+    monkeypatch.setattr(cli, "LIMIT_TIME_REAL", 300)
+    monkeypatch.setattr(cli, "LIMIT_TIME_CPU", 120)
+    assert cli._limits_row(None) == "4, limit-time-real 300s, limit-time-cpu 120s"
+    monkeypatch.setattr(cli, "_running_flags", lambda pid: {
+        "workers": "1", "http-port": "8086", "addons-path": "x"})
+    row = cli._limits_row(123)
+    assert row.startswith("1, limit-time-real Odoo's default") and "restart to apply" in row
+    monkeypatch.setattr(cli, "_running_flags", lambda pid: {
+        "workers": "4", "limit-time-real": "300", "limit-time-cpu": "120"})
+    assert cli._limits_row(123) == "4, limit-time-real 300s, limit-time-cpu 120s"
+
+
+def test_running_flags_reads_proc():
+    assert cli._running_flags(999_999_999) == {}  # no such process
+
+
+def test_install_carries_worker_settings_into_unit():
+    unit = cli._render_unit("/bin/iap", "/usr/bin", {"IAP_WORKERS": "6", "IAP_LIMIT_TIME_REAL": "600"}, dev=False)
+    assert "Environment=IAP_WORKERS=6\n" in unit and "Environment=IAP_LIMIT_TIME_REAL=600\n" in unit

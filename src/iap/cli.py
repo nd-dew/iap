@@ -37,6 +37,22 @@ PYTHON = Path(os.getenv("IAP_PYTHON", ODOO_DIR / ".venv/bin/python"))
 PORT = int(os.getenv("IAP_PORT", "8086"))
 GEVENT_PORT = int(os.getenv("IAP_GEVENT_PORT", PORT + 1))  # Odoo's longpolling port, with --workers
 DB = os.getenv("IAP_DB", "iap")
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    """An integer setting from the environment; unset, invalid or below ``minimum`` gives ``default``."""
+    try:
+        value = int(os.environ[name])
+    except (KeyError, ValueError):
+        return default
+    return value if value >= minimum else default
+
+
+# HTTP workers: several, so slow requests (embedding batches of ~30 s) don't queue the
+# showroom call starts behind them. Odoo's memory limits per worker stay at their defaults.
+WORKERS = _env_int("IAP_WORKERS", 4)
+LIMIT_TIME_REAL = _env_int("IAP_LIMIT_TIME_REAL", 300)  # seconds, wall clock per request
+LIMIT_TIME_CPU = _env_int("IAP_LIMIT_TIME_CPU", 120)  # seconds, CPU per request
 STATE_DIR = Path(os.getenv("XDG_STATE_HOME", HOME / ".local/state")) / "iap"
 PID_FILE = STATE_DIR / "iap.pid"
 LOG_FILE = STATE_DIR / "iap.log"
@@ -57,7 +73,10 @@ REPOS = {
 API_KEYS = ("OPENAI_API_KEY", "GEAP_SERVICE_ACCOUNT")
 START_TIMEOUT = 90
 # Configuration variables copied into the unit when they are set at install time
-CONFIG_VARS = ("IAP_ODOO_DIR", "IAP_APPS_DIR", "IAP_PYTHON", "IAP_PORT", "IAP_GEVENT_PORT", "IAP_DB")
+CONFIG_VARS = (
+    "IAP_ODOO_DIR", "IAP_APPS_DIR", "IAP_PYTHON", "IAP_PORT", "IAP_GEVENT_PORT", "IAP_DB",
+    "IAP_WORKERS", "IAP_LIMIT_TIME_REAL", "IAP_LIMIT_TIME_CPU",
+)
 
 app = typer.Typer(
     help="Run the Odoo AI IAP service locally.",
@@ -272,6 +291,32 @@ def _current_pid() -> int | None:
     return _service_pid() if _service_installed() else _read_pid()
 
 
+def _running_flags(pid: int) -> dict[str, str]:
+    """``--flag=value`` options of the running server's command line (Linux /proc), else {}."""
+    try:
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
+    except OSError:
+        return {}
+    return dict(a[2:].split("=", 1) for a in args if a.startswith("--") and "=" in a)
+
+
+def _limits_row(pid: int | None) -> str:
+    """Workers and time limits: the running server's, and the configured ones if a restart would change them."""
+    configured = {"workers": str(WORKERS), "limit-time-real": str(LIMIT_TIME_REAL), "limit-time-cpu": str(LIMIT_TIME_CPU)}
+
+    def fmt(values: dict[str, str]) -> str:
+        real, cpu = (f"{values[k]}s" if k in values else "Odoo's default" for k in ("limit-time-real", "limit-time-cpu"))
+        return f"{values.get('workers', '?')}, limit-time-real {real}, limit-time-cpu {cpu}"
+
+    running = _running_flags(pid) if pid else {}
+    if not running:
+        return fmt(configured)
+    running = {k: running[k] for k in configured if k in running}
+    if running == configured:
+        return fmt(running)
+    return f"{fmt(running)}  [yellow]⟳ configured {fmt(configured)}; restart to apply[/]"
+
+
 def _show_status(pid: int | None) -> None:
     healthy = _healthy()
     if pid and healthy:
@@ -303,6 +348,7 @@ def _show_status(pid: int | None) -> None:
     if pid:
         service.add_row("pid", f"{pid}  (up {_uptime(pid)})")
     service.add_row("endpoint", ENDPOINT)
+    service.add_row("workers", _limits_row(pid))
     service.add_row("database", DB)
     service.add_row("log", str(LOG_FILE))
     code = _grid()
@@ -492,7 +538,11 @@ def _server_cmd(update: bool, dev: bool, first_run: bool = False) -> list[str]:
         "--http-interface", "127.0.0.1",
         "--http-port", str(PORT),
         "--gevent-port", str(GEVENT_PORT),
-        "--workers=1",
+        # Cron workers keep Odoo's default (--max-cron-threads=2); the gevent port serves
+        # longpolling for all the HTTP workers.
+        f"--workers={WORKERS}",
+        f"--limit-time-real={LIMIT_TIME_REAL}",
+        f"--limit-time-cpu={LIMIT_TIME_CPU}",
     ]
     if dev:
         cmd.append("--dev=all")
