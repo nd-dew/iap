@@ -9,6 +9,7 @@ survives reboots and crashes, and start/stop/restart/status then go through
 systemd. `iap run` is the foreground command that unit executes.
 """
 import getpass
+import json
 import os
 import platform
 import re
@@ -21,6 +22,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 
 import typer
@@ -72,6 +74,7 @@ REPOS = {
 # Provider credentials read by iap_ai: OpenAI, and the Vertex / Gemini Enterprise service account
 API_KEYS = ("OPENAI_API_KEY", "GEAP_SERVICE_ACCOUNT")
 START_TIMEOUT = 90
+FIRST_RUN_TIMEOUT = 300  # creating the database and installing odoo_ai takes ~1.5 min on a laptop
 # Configuration variables copied into the unit when they are set at install time
 CONFIG_VARS = (
     "IAP_ODOO_DIR", "IAP_APPS_DIR", "IAP_PYTHON", "IAP_PORT", "IAP_GEVENT_PORT", "IAP_DB",
@@ -107,10 +110,14 @@ def _read_pid() -> int | None:
     return pid
 
 
-def _port_open() -> bool:
+def _port_in_use(port: int) -> bool:
     with socket.socket() as s:
         s.settimeout(0.3)
-        return s.connect_ex(("127.0.0.1", PORT)) == 0
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _port_open() -> bool:
+    return _port_in_use(PORT)
 
 
 def _healthy() -> bool:
@@ -280,7 +287,7 @@ def _stale_hint(name: str, path: Path, heads: dict[str, str], since: float) -> s
 
 def _mode() -> str:
     if not _service_installed():
-        return "background  [dim](iap service install: survive reboots and crashes)[/]"
+        return "background  [dim](iap service install: survive reboots and crashes)[/]" if _supported() else "background"
     enabled = "[green]enabled[/]" if _service_enabled() else "[yellow]disabled[/]"
     active = "[green]active[/]" if _service_active() else "[yellow]inactive[/]"
     return f"service  [dim](systemd user unit: {enabled}, {active})[/]"
@@ -364,13 +371,21 @@ def _show_status(pid: int | None) -> None:
 # systemd service helpers
 # ---------------------------------------------------------------------------
 
+def _systemd() -> bool:
+    """Whether systemd runs this machine (sd_booted): not in most containers, nor in WSL without systemd."""
+    return Path("/run/systemd/system").is_dir()
+
+
 def _supported() -> bool:
-    return platform.system() == "Linux"
+    return platform.system() == "Linux" and _systemd()
 
 
 def _systemctl(*args: str, check: bool = False) -> subprocess.CompletedProcess:
     """Run `systemctl --user`; with check, print the error and exit if it fails."""
-    res = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+    try:
+        res = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+    except FileNotFoundError:  # no systemd (a container, WSL without systemd): no service mode
+        res = subprocess.CompletedProcess(["systemctl"], 1, "", "systemctl isn't installed (no systemd on this machine).")
     if check and res.returncode:
         console.print(f"[red]systemctl --user {' '.join(args)} failed:[/] {res.stderr.strip()}")
         raise typer.Exit(1)
@@ -399,7 +414,8 @@ def _service_pid() -> int | None:
 
 def _require_linux() -> None:
     if not _supported():
-        console.print(f"[yellow]iap service: not supported yet on {platform.system()}.[/]")
+        why = "this machine has no systemd" if platform.system() == "Linux" else f"not supported yet on {platform.system()}"
+        console.print(f"[yellow]iap service: {why}.[/] Use [bold]iap start[/] instead.")
         raise typer.Exit(1)
 
 
@@ -504,21 +520,303 @@ def _linger_enabled() -> bool | None:
 
 
 # ---------------------------------------------------------------------------
-# server command
+# preflight: what the service needs, and how to get it
 # ---------------------------------------------------------------------------
 
-def _check_paths() -> None:
-    for path in (ODOO_DIR / "odoo/odoo-bin", APPS_DIR / "iap_ai", PYTHON):
-        if not path.exists():
-            console.print(f"[red]Missing {path}[/] (see IAP_ODOO_DIR / IAP_APPS_DIR / IAP_PYTHON)")
-            raise typer.Exit(1)
+BRANCH = "saas-19.4"  # Odoo AI runs on this branch of Odoo and iap-apps
+# A few of Odoo's own packages: if they import, the venv has Odoo's requirements
+ODOO_IMPORTS = ("psycopg2", "werkzeug", "lxml", "PIL", "babel", "passlib", "gevent")
 
 
-def _warn_missing_keys(env: dict[str, str] | None = None) -> None:
-    env = os.environ if env is None else env
-    if missing := [k for k in API_KEYS if not env.get(k)]:
-        console.print(f"[yellow]{', '.join(missing)} not set; calls to that provider will fail.[/]")
+@dataclass
+class Check:
+    name: str
+    status: str  # "ok", "warn" (works, with a caveat) or "fail" (the server can't start)
+    message: str
+    fix: str = ""
 
+
+def _mac() -> bool:
+    return platform.system() == "Darwin"
+
+
+def _check_tools() -> list[Check]:
+    hints = {
+        "uv": "Install it: curl -LsSf https://astral.sh/uv/install.sh | sh",
+        "git": "Install it: " + ("xcode-select --install" if _mac() else "sudo apt install git"),
+        "psql": "Install the PostgreSQL client: "
+                + ("brew install libpq && brew link --force libpq" if _mac() else "sudo apt install postgresql-client"),
+    }
+    missing = [Check(tool, "fail", f"`{tool}` isn't installed (or not on your PATH).", fix)
+               for tool, fix in hints.items() if not shutil.which(tool)]
+    return missing or [Check("tools", "ok", "uv, git and psql are installed.")]
+
+
+def _pg_problem(stderr: str) -> tuple[str, str]:
+    """(what is wrong, how to fix it) for a failed psql connection."""
+    user = getpass.getuser()
+    if m := re.search(r'role "([^"]+)" does not exist', stderr):
+        role = m.group(1)
+        create = f"createuser -U postgres --superuser {role}" if _mac() else f"sudo -u postgres createuser --superuser {role}"
+        return f"PostgreSQL has no user named {role!r}.", f"Create it: {create}"
+    if m := re.search(r'Peer authentication failed for user "([^"]+)"', stderr):
+        return (f"PostgreSQL only lets you in as your login user ({user}), not {m.group(1)!r}.",
+                f"Unset PGUSER, or set it to {user}.")
+    if "password" in stderr:
+        return ("PostgreSQL asks for a password.",
+                "Put it in ~/.pgpass (https://www.postgresql.org/docs/current/libpq-pgpass.html), or export PGPASSWORD.")
+    if any(s in stderr for s in ("could not connect", "Connection refused", "No such file or directory", "connection to server")):
+        if _mac():
+            return ("PostgreSQL isn't running, or not where psql looks for it.",
+                    "Start it: brew services start postgresql@16  (not installed? brew install postgresql@16)")
+        if not _pg_server_installed():
+            return "The PostgreSQL server isn't installed.", "Install it: sudo apt install postgresql"
+        start = "sudo systemctl start postgresql" if _systemd() else "sudo service postgresql start"
+        return "PostgreSQL is installed but not running.", f"Start it: {start}"
+    first = stderr.strip().splitlines()[0] if stderr.strip() else "unknown error"
+    return f"Can't connect to PostgreSQL: {first}", f"Check that `psql -d postgres` works as {user}."
+
+
+def _pg_server_installed() -> bool:
+    """Linux: whether a PostgreSQL server is installed on this machine (Debian/Ubuntu or other layouts)."""
+    return bool(shutil.which("postgres") or shutil.which("pg_ctlcluster") or list(Path("/usr/lib/postgresql").glob("*/bin/postgres")))
+
+
+def _check_postgres() -> Check:
+    if not shutil.which("psql"):
+        return Check("PostgreSQL", "fail", "Can't check PostgreSQL without psql.", "Install psql first (see above).")
+    try:
+        res = subprocess.run(
+            ["psql", "-d", "postgres", "-At", "-v", f"db={DB}"],
+            input="SELECT current_user, rolcreatedb OR rolsuper, EXISTS (SELECT 1 FROM pg_database WHERE datname = :'db')"
+                  " FROM pg_roles WHERE rolname = current_user",
+            capture_output=True, text=True, timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        return Check("PostgreSQL", "fail", "PostgreSQL doesn't answer (timed out after 10 s).",
+                     "Check that `psql -d postgres` works.")
+    if res.returncode != 0:
+        return Check("PostgreSQL", "fail", *_pg_problem(res.stderr))
+    user, can_create, has_db = (res.stdout.strip().split("|") + ["", "", ""])[:3]
+    if has_db != "t" and can_create != "t":
+        grant = f'ALTER ROLE "{user}" CREATEDB'
+        cmd = f"psql -U postgres -c '{grant}'" if _mac() else f"sudo -u postgres psql -c '{grant}'"
+        return Check("PostgreSQL", "fail", f"User {user!r} can't create the {DB!r} database the IAP needs.",
+                     f"Allow it: {cmd}")
+    return Check("PostgreSQL", "ok", f"Connected as {user}.")
+
+
+def _branch_warning(path: Path) -> str | None:
+    """Why the checkout at path doesn't look like saas-19.4, or None if it does."""
+    if _git(path, "rev-parse", "HEAD") is None:
+        return None  # not a git checkout (e.g. an archive): nothing to compare with
+    if _git(path, "branch", "--show-current") == BRANCH:
+        return None
+    refs = (_git(path, "for-each-ref", "--format=%(refname)", f"refs/heads/{BRANCH}", f"refs/remotes/*/{BRANCH}") or "").split()
+    if not refs:
+        return f"has no {BRANCH} branch."
+    # Commits in HEAD that saas-19.4 doesn't have: a few for a feature branch on top of it,
+    # thousands for another Odoo version
+    extra = min(int(_git(path, "rev-list", "--count", f"{ref}..HEAD") or 10**9) for ref in refs)
+    if extra < 500:
+        return None
+    branch = _git(path, "branch", "--show-current") or "a detached HEAD"
+    return f"is on {branch}, not {BRANCH}."
+
+
+def _repo_check(name: str, path: Path, ok_message: str) -> Check:
+    if warning := _branch_warning(path):
+        return Check(name, "warn", f"{_tilde(path)} {warning} Odoo AI needs {BRANCH}.",
+                     f"Switch: git -C {_tilde(path)} fetch origin {BRANCH} && git -C {_tilde(path)} checkout {BRANCH}")
+    return Check(name, "ok", ok_message)
+
+
+def _check_odoo() -> Check:
+    if not (ODOO_DIR / "odoo/odoo-bin").exists():
+        return Check(
+            "Odoo", "fail", f"No Odoo checkout at {_tilde(ODOO_DIR / 'odoo')}.",
+            f"Clone Odoo {BRANCH}: git clone -b {BRANCH} --single-branch --depth 1 https://github.com/odoo/odoo.git {_tilde(ODOO_DIR / 'odoo')}\n"
+            "Or, if you already have one elsewhere, set IAP_ODOO_DIR to the folder that contains its odoo/ directory.",
+        )
+    return _repo_check("Odoo", ODOO_DIR / "odoo", f"{_tilde(ODOO_DIR / 'odoo')}")
+
+
+def _check_python() -> Check:
+    venv = PYTHON.parent.parent
+    install = f"uv pip install --python {_tilde(PYTHON)} -r {_tilde(ODOO_DIR / 'odoo/requirements.txt')}"
+    # python-ldap and psycopg2 build from source: they need a compiler and these headers
+    system = ("brew install openldap libpq" if _mac()
+              else "sudo apt install build-essential python3-dev libldap2-dev libsasl2-dev libpq-dev")
+    if not PYTHON.exists():
+        return Check(
+            "Python", "fail", f"No Python for Odoo at {_tilde(PYTHON)}.",
+            f"Create a venv with Odoo's requirements:\n  {system}\n  uv venv --python 3.12 {_tilde(venv)}\n  {install}\n"
+            "Or set IAP_PYTHON to the python of a venv you already use for Odoo 19.",
+        )
+    try:
+        res = subprocess.run([str(PYTHON), "-c", f"import {', '.join(ODOO_IMPORTS)}"],
+                             capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return Check("Python", "warn", f"{_tilde(PYTHON)} took over 60 s to import Odoo's packages.")
+    if res.returncode != 0:
+        m = re.search(r"No module named '([^']+)'", res.stderr)
+        what = f"(no {m.group(1)})" if m else f"({res.stderr.strip().splitlines()[-1] if res.stderr.strip() else 'import failed'})"
+        return Check("Python", "fail", f"{_tilde(PYTHON)} is missing Odoo's Python packages {what}.",
+                     f"Install them:\n  {system}\n  {install}")
+    return Check("Python", "ok", _tilde(PYTHON))
+
+
+def _check_apps() -> Check:
+    clone = f"git clone -b {BRANCH} git@github.com:odoo/iap-apps.git {_tilde(APPS_DIR)}"
+    if not APPS_DIR.is_dir():
+        return Check(
+            "iap-apps", "fail", f"iap-apps isn't cloned at {_tilde(APPS_DIR)}.",
+            "It's a private repo: ask the IAP team for access to github.com/odoo/iap-apps, then:\n"
+            f"  {clone}\nOr set IAP_APPS_DIR if it's cloned elsewhere.",
+        )
+    if not (APPS_DIR / "iap_ai").is_dir():
+        return Check("iap-apps", "fail", f"{_tilde(APPS_DIR)} has no iap_ai folder (wrong branch?).",
+                     f"Switch: git -C {_tilde(APPS_DIR)} fetch origin {BRANCH} && git -C {_tilde(APPS_DIR)} checkout {BRANCH}")
+    return _repo_check("iap-apps", APPS_DIR, _tilde(APPS_DIR))
+
+
+def _read_env_file() -> dict[str, str]:
+    """The service's saved keys (~/.config/iap/env), unquoted."""
+    try:
+        text = ENV_FILE.read_text()
+    except OSError:
+        return {}
+    values = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = re.sub(r"\\(.)", r"\1", value[1:-1])
+        values[key.strip()] = value
+    return values
+
+
+def _check_keys(env: dict[str, str], service: bool = False) -> list[Check]:
+    """The AI provider keys in the server's environment. Missing keys only break that provider."""
+    then = "\nThen save it for the service: iap service install --force-env" if service else ""
+    ask = "Ask the Odoo AI team for a development"
+    checks = []
+    if env.get("OPENAI_API_KEY"):
+        checks.append(Check("OpenAI key", "ok", "OPENAI_API_KEY is set."))
+    else:
+        checks.append(Check("OpenAI key", "warn", "OPENAI_API_KEY isn't set: OpenAI calls will fail.",
+                            f"{ask} OpenAI key, then add to your shell profile: export OPENAI_API_KEY=...{then}"))
+    account = env.get("GEAP_SERVICE_ACCOUNT")
+    sa_file = env.get("GEAP_SERVICE_ACCOUNT_FILE")
+    sa_fix = (f"{ask} Gemini Enterprise Agent Platform service account (a JSON file), then add to your shell profile:"
+              f" export GEAP_SERVICE_ACCOUNT_FILE=/path/to/service-account.json{then}")
+    if not account and sa_file:
+        checks.append(Check("Gemini key", "warn", f"GEAP_SERVICE_ACCOUNT_FILE is {sa_file}, which can't be read: Gemini calls will fail.",
+                            "Fix the path, or the file's permissions."))
+    elif not account:
+        checks.append(Check("Gemini key", "warn", "GEAP_SERVICE_ACCOUNT isn't set: Gemini calls will fail.", sa_fix))
+    else:
+        try:
+            json.loads(account)
+            checks.append(Check("Gemini key", "ok", "GEAP_SERVICE_ACCOUNT is set."))
+        except ValueError:
+            checks.append(Check("Gemini key", "warn", "GEAP_SERVICE_ACCOUNT isn't valid JSON: Gemini calls will fail.",
+                                "It must be the service account's JSON content (or use GEAP_SERVICE_ACCOUNT_FILE=/path/to/file.json)."))
+    return checks
+
+
+def _check_ports() -> Check:
+    if _current_pid() and _healthy():
+        return Check("Ports", "ok", f"{PORT} and {GEVENT_PORT}, used by the running IAP.")
+    busy = [p for p in (PORT, GEVENT_PORT) if _port_in_use(p)]
+    if busy:
+        return Check("Ports", "fail", f"Port {' and '.join(map(str, busy))} already in use by another program.",
+                     "Stop that program, or pick other ports: export IAP_PORT=9086 (and IAP_GEVENT_PORT, default IAP_PORT + 1).")
+    return Check("Ports", "ok", f"{PORT} and {GEVENT_PORT} are free.")
+
+
+def _key_env(service: bool) -> dict[str, str]:
+    """The keys the server will see: the service's saved file in service mode, else this shell's."""
+    return _server_env(_read_env_file() if service else None)
+
+
+def _checks(service: bool, ports: bool) -> list[Check]:
+    tools = _check_tools()
+    checks = [*tools, _check_postgres(), _check_odoo(), _check_python(), _check_apps(), *_check_keys(_key_env(service), service)]
+    if ports:
+        checks.append(_check_ports())
+    return checks
+
+
+ICONS = {"ok": "[green]✓[/]", "warn": "[yellow]![/]", "fail": "[red]✗[/]"}
+
+
+def _print_checks(checks: list[Check]) -> None:
+    for c in checks:
+        console.print(f"{ICONS[c.status]} [bold]{c.name}[/]: {c.message}", highlight=False)
+        if c.fix and c.status != "ok":
+            for line in c.fix.splitlines():
+                console.print(f"    [dim]→[/] {line}" if not line.startswith("  ") else f"      {line.strip()}", highlight=False)
+
+
+def _preflight(service: bool = False) -> None:
+    """Before starting: show what is wrong and how to fix it; exit if the server can't start."""
+    checks = [c for c in _checks(service, ports=False) if c.status != "ok"]
+    _print_checks(checks)
+    if any(c.status == "fail" for c in checks):
+        console.print("\nFix the above, then try again. [bold]iap doctor[/] re-checks everything.")
+        raise typer.Exit(1)
+
+
+def _explain_crash(lines: list[str]) -> str:
+    """A plain-language hint for why the server exited, from its log."""
+    text = "".join(lines)
+    if m := re.search(r"No module named '([^']+)'", text):
+        return (f"Odoo's Python is missing the {m.group(1)!r} package. Install Odoo's requirements:\n"
+                f"  uv pip install --python {_tilde(PYTHON)} -r {_tilde(ODOO_DIR / 'odoo/requirements.txt')}")
+    if "OperationalError" in text or "connection to server" in text:
+        return "Odoo couldn't use PostgreSQL. Run [bold]iap doctor[/] to see why."
+    if "Address already in use" in text:
+        return f"Port {PORT} or {GEVENT_PORT} is taken by another program. Stop it, or set IAP_PORT (and IAP_GEVENT_PORT)."
+    if "No solution found" in text or "Failed to build" in text or "failed to" in text.lower() and "uv" in text.lower():
+        return ("uv couldn't install iap_ai's requirements (see the log above). Packages built from source need "
+                "system headers: " + ("xcode-select --install" if _mac() else "sudo apt install build-essential python3-dev libpq-dev"))
+    return "Run [bold]iap doctor[/] to check the setup, and [bold]iap logs -n 200[/] for the full log."
+
+
+@app.command()
+def doctor() -> None:
+    """Check everything the IAP needs, and say how to fix what's missing."""
+    checks = _checks(service=_service_installed(), ports=True)
+    _print_checks(checks)
+    if any(c.status == "fail" for c in checks):
+        console.print("\n[red]Not ready.[/] Fix the ✗ lines above, then run [bold]iap doctor[/] again.")
+        raise typer.Exit(1)
+    if any(c.status == "warn" for c in checks):
+        console.print("\n[yellow]Ready, with warnings.[/] Start it with [bold]iap start[/].")
+    else:
+        console.print("\n[green]Ready.[/] Start it with [bold]iap start[/].")
+
+
+def _require_psql() -> None:
+    """Commands that read your databases: a plain message instead of a traceback when psql is missing."""
+    if not shutil.which("psql"):
+        _print_checks([c for c in _check_tools() if c.name == "psql"])
+        raise typer.Exit(1)
+
+
+def _require_postgres() -> None:
+    """Commands that change your databases: stop with the reason when PostgreSQL can't be used."""
+    _require_psql()
+    if (check := _check_postgres()).status == "fail" and "can't create" not in check.message:
+        _print_checks([check])
+        raise typer.Exit(1)
+
+
+# ---------------------------------------------------------------------------
+# server command
+# ---------------------------------------------------------------------------
 
 def _server_cmd(update: bool, dev: bool, first_run: bool = False) -> list[str]:
     """The Odoo command line, shared by `start` (background) and `run` (foreground)."""
@@ -553,14 +851,17 @@ def _server_cmd(update: bool, dev: bool, first_run: bool = False) -> list[str]:
     return cmd
 
 
-def _server_env() -> dict[str, str]:
-    """Environment of the server process: ours, plus the service account read from its file if needed."""
-    env = {**os.environ, "ODOO_AI_TEST_MODE": "1"}  # no IAP billing/credit checks
-    if (sa_file := os.getenv("GEAP_SERVICE_ACCOUNT_FILE")) and not env.get("GEAP_SERVICE_ACCOUNT"):
+def _server_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment of the server process: ours (or base), plus the service account read from its file if needed.
+
+    An unreadable file is left for the preflight's key check to report.
+    """
+    env = {**(os.environ if base is None else base), "ODOO_AI_TEST_MODE": "1"}  # no IAP billing/credit checks
+    if (sa_file := env.get("GEAP_SERVICE_ACCOUNT_FILE")) and not env.get("GEAP_SERVICE_ACCOUNT"):
         try:
             env["GEAP_SERVICE_ACCOUNT"] = Path(sa_file).expanduser().read_text()
         except OSError:
-            console.print(f"[yellow]Cannot read GEAP_SERVICE_ACCOUNT_FILE ({sa_file}).[/]")
+            pass
     return env
 
 
@@ -569,19 +870,20 @@ def _write_heads() -> None:
     HEADS_FILE.write_text("".join(f"{name} {_git(path, 'rev-parse', 'HEAD')}\n" for name, path in REPOS.items()))
 
 
-def _wait_healthy(what: str, proc: subprocess.Popen | None = None) -> None:
+def _wait_healthy(what: str, proc: subprocess.Popen | None = None, timeout: int = START_TIMEOUT) -> None:
     with console.status(f"[bold]{what}[/] on {ENDPOINT} ..."):
-        deadline = time.monotonic() + START_TIMEOUT
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if proc is not None and proc.poll() is not None:
                 PID_FILE.unlink(missing_ok=True)
                 console.print(f"[red]IAP exited with code {proc.returncode}.[/]")
                 _show_logs(30)
+                console.print(_explain_crash(_tail(300)), highlight=False)
                 raise typer.Exit(1)
             if _healthy():
                 return
             time.sleep(0.5)
-    console.print(f"[yellow]Not healthy after {START_TIMEOUT}s; still running, check the logs.[/]")
+    console.print(f"[yellow]Not healthy after {timeout}s; still running.[/] Check [bold]iap logs[/], or run [bold]iap doctor[/].")
 
 
 # ---------------------------------------------------------------------------
@@ -599,8 +901,7 @@ def _start_background(update: bool = False, dev: bool = True) -> None:
     if _port_open():
         console.print(f"[red]Port {PORT} is already in use by another process.[/] Stop it, or set IAP_PORT.")
         raise typer.Exit(1)
-    _check_paths()
-    _warn_missing_keys()
+    _preflight()
 
     first_run = not _db_exists(DB)
     cmd = _server_cmd(update, dev, first_run)
@@ -614,7 +915,7 @@ def _start_background(update: bool = False, dev: bool = True) -> None:
     _write_heads()
 
     what = "installing odoo_ai in a new database" if first_run else "updating odoo_ai" if update else "starting"
-    _wait_healthy(what, proc)
+    _wait_healthy(what, proc, FIRST_RUN_TIMEOUT if first_run else START_TIMEOUT)
     _show_status(proc.pid)
     console.print(f"Point a database at it with [bold]iap connect <db>[/].")
 
@@ -634,6 +935,7 @@ def _start_service(update: bool) -> None:
             console.print("[dim]Applied on the next restart: iap restart[/]")
         _show_status(_current_pid())
         return
+    _preflight(service=True)
     if update:
         _update_once()
     console.print("Starting the systemd service ...")
@@ -693,6 +995,7 @@ def stop() -> None:
 def restart(update: bool = typer.Option(False, "--update", "-u", help="Update the odoo_ai module on start.")) -> None:
     """Restart the IAP service (e.g. after switching the iap-apps branch)."""
     if _service_installed():
+        _preflight(service=True)
         if update:
             _update_once()
         console.print("Restarting (systemd service) ...")
@@ -710,9 +1013,8 @@ def run(
     dev: bool = typer.Option(False, "--dev", help="Pass --dev=all to Odoo (auto-reload)."),
 ) -> None:
     """Run the server in the foreground (what the systemd unit executes)."""
-    _check_paths()
+    _preflight()
     env = _server_env()
-    _warn_missing_keys(env)
     update = update or UPDATE_ONCE.exists()
     cmd = _server_cmd(update, dev, first_run=not _db_exists(DB))
     _write_heads()
@@ -734,7 +1036,7 @@ def install(
 ) -> None:
     """Install and start the IAP as a systemd user service."""
     _require_linux()
-    _check_paths()
+    _preflight(service=ENV_FILE.exists() and not force_env)
     pid = _read_pid()
     if pid and not replace:
         console.print(f"[red]A background instance is running (pid {pid}).[/] Use --replace to stop it and start the service.")
@@ -742,7 +1044,6 @@ def install(
     if not pid and _port_open() and not _service_active():
         console.print(f"[red]Port {PORT} is already in use by another process.[/] Stop it, or set IAP_PORT.")
         raise typer.Exit(1)
-    _warn_missing_keys()
     if pid:
         console.print("[yellow]Stopping the background instance; IAP calls fail for a few seconds.[/]")
         _stop()
@@ -790,6 +1091,7 @@ def uninstall(
 def service_status() -> None:
     """Show whether the systemd service is enabled and active, and the usual status."""
     _require_linux()
+    _require_psql()
     if not _service_installed():
         console.print("[dim]Service not installed (iap service install).[/]")
     else:
@@ -803,6 +1105,7 @@ def status(
     fetch: bool = typer.Option(False, "--fetch", "-f", help="Fetch upstream first, for fresh 'behind' counts."),
 ) -> None:
     """Show whether the IAP service is running, which databases use it, and how its code compares to upstream."""
+    _require_psql()
     if fetch:
         _fetch(list(REPOS.values()))
     _show_status(_current_pid())
@@ -811,6 +1114,7 @@ def status(
 @app.command()
 def fetch() -> None:
     """Fetch upstream for the Odoo and iap-apps repos the service runs on, and show the status."""
+    _require_psql()
     _fetch(list(REPOS.values()))
     _show_status(_current_pid())
 
@@ -916,7 +1220,7 @@ def dbs() -> None:
         dbs = _client_databases()
         last = {c[0]: c[3] for c in _clients()}
     if not dbs:
-        console.print("[dim]No local database has the ai module installed.[/]")
+        console.print("[dim]No local database has the ai module installed yet.[/] Install the AI app in your Odoo database, then run this again.")
         return
     t = Table(box=None, padding=(0, 2), header_style="bold")
     t.add_column("database", no_wrap=True)
@@ -942,6 +1246,7 @@ def connect(
     force: bool = typer.Option(False, "--force", help="With --all, also change databases set to another endpoint."),
 ) -> None:
     """Point a dev database's `ai.endpoint` at the local IAP service."""
+    _require_postgres()
     if all_ == bool(db):
         console.print("[red]Pass either a database name or --all.[/]")
         raise typer.Exit(1)
@@ -950,7 +1255,7 @@ def connect(
         raise typer.Exit(1)
     dbs = [db] if db else list(_client_databases())
     if not dbs:
-        console.print("[dim]No local database has the ai module installed.[/]")
+        console.print("[dim]No local database has the ai module installed yet.[/] Install the AI app in your Odoo database, then run this again.")
         return
     target = "the public Odoo AI endpoint" if reset else ENDPOINT
     failed = False

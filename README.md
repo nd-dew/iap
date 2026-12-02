@@ -25,6 +25,7 @@ uv tool install git+https://github.com/nd-dew/iap
 ## Usage
 
 ```bash
+iap doctor          # check the setup; says how to fix anything missing
 iap start           # start the local IAP service
 iap connect --all   # point your local Odoo databases at it
 iap logs -f         # watch it work
@@ -69,7 +70,9 @@ instead of Odoo's.
 
 ## Assumptions
 
-`iap` doesn't set anything up for you. It expects:
+`iap` doesn't set anything up for you, but it tells you what's missing and how to
+get it: run `iap doctor`. `iap start` runs the same checks first, and stops with the
+fix if the server couldn't start. It expects:
 
 - **Linux or macOS**, with `uv`, `git` and `psql` installed
 - **A local PostgreSQL** you can use without a password (like a normal Odoo dev setup)
