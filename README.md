@@ -77,7 +77,9 @@ fix if the server couldn't start. It expects:
 - **Linux or macOS**, with `uv`, `git` and `psql` installed
 - **A local PostgreSQL** you can use without a password (like a normal Odoo dev setup)
 - **Odoo 19.4** in `~/repos/Odoo/wt/saas-19.4/odoo`, with a ready Python venv in
-  `~/repos/Odoo/wt/saas-19.4/.venv` (the [odoo-wt](https://github.com/nd-dew/odoo-wt) layout)
+  `~/repos/Odoo/wt/saas-19.4/.venv` (the [odoo-wt](https://github.com/nd-dew/odoo-wt) layout).
+  Any Python with Odoo's packages works, made with uv, pip or Ubuntu's apt packages
+  (`setup/debinstall.sh`): point `IAP_PYTHON` at it
 - **iap-apps** cloned in `~/repos/iap-apps`, on the `saas-19.4` branch (private repo, needs access)
 - **Your AI keys** in the environment: `OPENAI_API_KEY` and `GEAP_SERVICE_ACCOUNT`
 - **Port 8086** free
@@ -107,3 +109,12 @@ until the next `iap restart`. `iap service install` copies these variables into 
 State (pid file, log) lives in `~/.local/state/iap/`. The service's keys live in `~/.config/iap/`.
 `iap_ai`'s own Python requirements are layered on top of the Odoo venv for each run,
 so that venv is never modified.
+
+## Tests
+
+```bash
+uv run pytest
+# a fresh Ubuntu user following `iap doctor` until the IAP runs (CI runs both)
+docker run --rm -v "$PWD:/src:ro" ubuntu:24.04 /src/tests/e2e/fresh_ubuntu.sh uv-venv
+docker run --rm -v "$PWD:/src:ro" ubuntu:24.04 /src/tests/e2e/fresh_ubuntu.sh apt-python
+```
